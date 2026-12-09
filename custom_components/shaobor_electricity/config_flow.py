@@ -187,17 +187,76 @@ class ConfigFlow(MobileIosLoginMixin, config_entries.ConfigFlow, domain=DOMAIN):
         return None
 
     async def _get_stored_auth(self) -> dict[str, Any] | None:
-        """Get full auth session from Store or existing entries."""
-        # 1. 尝试从共享 Store 读取
+        """Get full auth session from SQLite (single source of truth), Store, or existing entries."""
+        entries = list(self.hass.config_entries.async_entries(DOMAIN))
+        # 先从现有条目或 Store 获取授权码和首选登录账号，用于关联 SQLite 中的最新会话
+        fallback_token = self._auth_token or ""
+        preferred_account: str | None = None
+        fallback_entry: config_entries.ConfigEntry | None = None
+        for entry in entries:
+            if not fallback_token and entry.data.get(CONF_AUTH_TOKEN):
+                fallback_token = str(entry.data.get(CONF_AUTH_TOKEN))
+            if not preferred_account and entry.data.get(CONF_LOGIN_ACCOUNT):
+                preferred_account = str(entry.data.get(CONF_LOGIN_ACCOUNT))
+            if not fallback_entry and entry.data.get(CONF_AUTH_TOKEN):
+                fallback_entry = entry
+
+        store_data: dict[str, Any] | None = None
         try:
-            data = await self._get_store().async_load()
-            if isinstance(data, dict) and data.get("token"):
-                return data
+            raw = await self._get_store().async_load()
+            if isinstance(raw, dict):
+                store_data = raw
+                if not fallback_token and raw.get("token"):
+                    fallback_token = str(raw.get("token"))
         except Exception:
             pass
 
-        # 2. 兜底：从现有集成条目中重建
-        for entry in self.hass.config_entries.async_entries(DOMAIN):
+        # 1. 优先从 SQLite 单点真值表读取最新有效登录会话（避免读到 entry.data 中的过期旧 token）
+        if fallback_token:
+            try:
+                from .helpers.database import StateGridDatabase
+                db_path = self.hass.config.path(".storage", DOMAIN, "shaobor_electricity.db")
+                db = StateGridDatabase(self.hass, db_path)
+                await db.async_init()
+                db_auth = await db.async_get_latest_auth(preferred_account=preferred_account)
+                if db_auth and db_auth.get("user_token"):
+                    power_list = db_auth.get("power_user_list")
+                    if not isinstance(power_list, list) or not power_list:
+                        if fallback_entry:
+                            power_list = fallback_entry.data.get(CONF_POWER_USER_LIST) or []
+                        else:
+                            power_list = []
+                    _LOGGER.debug(
+                        "[配置流程] 从 SQLite 数据库恢复最新认证会话（账号: %s）",
+                        db_auth.get("login_account") or "",
+                    )
+                    return {
+                        "token": fallback_token,
+                        "user_token": db_auth.get("user_token"),
+                        "user_id": db_auth.get("user_id") or "",
+                        "access_token": db_auth.get("access_token") or "",
+                        "refresh_token": db_auth.get("refresh_token") or "",
+                        "power_user_list": power_list,
+                        "login_account": db_auth.get("login_account") or preferred_account or "",
+                        "username": (store_data or {}).get("username")
+                        or (fallback_entry.data.get(CONF_USERNAME) if fallback_entry else "")
+                        or "",
+                        "password": (store_data or {}).get("password")
+                        or (fallback_entry.data.get(CONF_PASSWORD) if fallback_entry else "")
+                        or "",
+                        "auto_relogin": (store_data or {}).get("auto_relogin")
+                        if store_data and "auto_relogin" in store_data
+                        else (fallback_entry.data.get(CONF_AUTO_RELOGIN, False) if fallback_entry else False),
+                    }
+            except Exception as err:
+                _LOGGER.debug("[配置流程] 从 SQLite 读取认证会话失败，回退 Store/条目: %s", err)
+
+        # 2. 尝试从共享 Store 读取（要求同时包含 token 与 user_token，防止仅含授权码草稿阻断兜底）
+        if store_data and store_data.get("token") and store_data.get("user_token"):
+            return store_data
+
+        # 3. 兜底：从现有集成条目中重建
+        for entry in entries:
             if entry.data.get(CONF_AUTH_TOKEN) and entry.data.get(CONF_USER_TOKEN):
                 _LOGGER.debug("[配置流程] 从现有条目 %s 中重建认证会话", entry.title)
                 return {
@@ -372,42 +431,71 @@ class ConfigFlow(MobileIosLoginMixin, config_entries.ConfigFlow, domain=DOMAIN):
         if auto_source == SOURCE_MOBILE or (auto_source is None and entry_data.get(CONF_DATA_SOURCE) == DATA_SOURCE_MOBILE_IOS):
             return await self.async_step_mobile_login_gate()
 
-        # 【静默修复】首先检查是否有其他同账号条目已经更新了全局 AuthStore
-        store = AuthStore(self.hass, STORAGE_VERSION, STORAGE_KEY)
-        stored = await store.async_load()
-        if stored and isinstance(stored, dict) and stored.get("access_token"):
-            current_login = entry_data.get(CONF_LOGIN_ACCOUNT)
+        # 【静默修复】首先检查 SQLite 或共享 Store 中是否有其他同账号条目更新了更新的登录态
+        current_login = entry_data.get(CONF_LOGIN_ACCOUNT)
+        stored: dict[str, Any] | None = None
+        if current_login:
+            try:
+                from .helpers.database import StateGridDatabase
+                db_path = self.hass.config.path(".storage", DOMAIN, "shaobor_electricity.db")
+                db = StateGridDatabase(self.hass, db_path)
+                await db.async_init()
+                db_auth = await db.async_get_auth(str(current_login))
+                if db_auth and db_auth.get("user_token"):
+                    stored = db_auth
+            except Exception as err:
+                _LOGGER.debug("[重新认证] 读取 SQLite 共享凭证失败: %s", err)
+        if not stored:
+            store = AuthStore(self.hass, STORAGE_VERSION, STORAGE_KEY)
+            raw_store = await store.async_load()
+            if isinstance(raw_store, dict) and raw_store.get("user_token"):
+                stored = raw_store
+
+        if stored and isinstance(stored, dict) and stored.get("user_token"):
             stored_login = stored.get("login_account")
-            
-            # 如果账号匹配，且保险箱里的 user_token 确实比我手里的新（或者不同），才尝试修复
+
+            # 如果账号匹配，且共享凭证里的 user_token 与当前条目不同，才尝试真实刷新校验
             if current_login and stored_login == current_login:
                 stored_user_token = stored.get("user_token")
                 current_user_token = entry_data.get(CONF_USER_TOKEN)
-                
+
                 if stored_user_token and stored_user_token == current_user_token:
-                    _LOGGER.debug("共享保险箱中的授权与当前条目一致（均已失效），跳过静默修复")
-                else:
-                    _LOGGER.info("检测到共享保险箱中有不同授权，尝试执行静默修复")
+                    _LOGGER.debug("共享凭证中的授权与当前条目一致（均已失效），跳过静默修复")
+                elif stored_user_token and self._auth_token:
+                    _LOGGER.info("检测到共享凭证中有不同授权，尝试真实刷新校验以静默修复")
                     temp_api = Shaobor95598ApiClient(
                         token=self._auth_token,
                         session=async_get_clientsession(self.hass),
                         machine_id=self._reauth_machine_id,
                     )
-                    # 手动注入共享的 access_token 进行验证
-                    temp_api._access_token = stored.get("access_token")
-                    
-                    if await temp_api.validate_token():
-                        _LOGGER.info("静默修复成功！已自动同步授权。")
-                        # 直接合并数据并保存，跳过后续步骤
-                        new_data = {
-                            **entry_data,
-                            CONF_USER_TOKEN: stored.get("user_token"),
-                            CONF_USER_ID: stored.get("user_id"),
-                            CONF_ACCESS_TOKEN: stored.get("access_token"),
-                            CONF_REFRESH_TOKEN: stored.get("refresh_token"),
-                            CONF_POWER_USER_LIST: stored.get("power_user_list"),
-                        }
-                        return await self._finish_entry(None, new_data)
+                    try:
+                        await temp_api.initialize()
+                        temp_api.load_auth_state(
+                            user_token=stored_user_token,
+                            user_id=stored.get("user_id") or entry_data.get(CONF_USER_ID),
+                            access_token=stored.get("access_token"),
+                            refresh_token=stored.get("refresh_token"),
+                            power_user_list=stored.get("power_user_list") or entry_data.get(CONF_POWER_USER_LIST),
+                            login_account=current_login,
+                        )
+                        tokens = await temp_api.refresh_access_token()
+                        if tokens.get("access_token"):
+                            _LOGGER.info("静默修复成功！已自动同步最新有效授权。")
+                            new_data = {
+                                **entry_data,
+                                CONF_USER_TOKEN: stored_user_token,
+                                CONF_USER_ID: stored.get("user_id") or entry_data.get(CONF_USER_ID),
+                                CONF_ACCESS_TOKEN: tokens["access_token"],
+                                CONF_REFRESH_TOKEN: tokens.get("refresh_token")
+                                or stored.get("refresh_token")
+                                or entry_data.get(CONF_REFRESH_TOKEN)
+                                or "",
+                                CONF_POWER_USER_LIST: stored.get("power_user_list")
+                                or entry_data.get(CONF_POWER_USER_LIST),
+                            }
+                            return await self._finish_entry(None, new_data)
+                    except Exception as err:
+                        _LOGGER.info("共享凭证静默修复校验失败，转为要求用户重新登录: %s", err)
 
         if not self._auth_token:
             return self.async_abort(reason="missing_token")

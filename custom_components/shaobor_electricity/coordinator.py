@@ -184,14 +184,18 @@ class Shaobor95598Coordinator(DataUpdateCoordinator):
             db_auth = await self.db.async_get_auth(login_acc) if login_acc else None
             async with self.hass.data[DOMAIN]["auth_lock"]:
                 try:
-                    if db_auth and db_auth.get("access_token"):
-                         self.api.load_auth_state(
+                    if db_auth and (db_auth.get("user_token") or db_auth.get("access_token")):
+                        self.api.load_auth_state(
                             user_token=db_auth.get("user_token"),
                             user_id=db_auth.get("user_id"),
                             access_token=db_auth.get("access_token"),
                             refresh_token=db_auth.get("refresh_token"),
-                         )
+                        )
                     await self.api.refresh_access_token()
+                except StateGridAuthError:
+                    # 明确认证失效（如 O10011、user_token 失效）必须向上抛出，
+                    # 交由下方 except StateGridAuthError 触发持久通知与 reauth 提醒
+                    raise
                 except Exception as e:
                     _LOGGER.debug(f"[认证] 预刷新 Token 失败 (非致命): {e}")
 

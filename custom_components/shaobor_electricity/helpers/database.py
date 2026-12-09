@@ -530,6 +530,37 @@ class StateGridDatabase:
                 conn.close()
         return await self.hass.async_add_executor_job(_get)
 
+    async def async_get_latest_auth(self, preferred_account: str | None = None) -> Dict | None:
+        """获取最新有效登录会话（优先匹配指定账号，否则按更新时间倒序取最近有 user_token 的记录）."""
+        import json
+        def _get():
+            conn = self._get_connection()
+            try:
+                cursor = conn.cursor()
+                row = None
+                if preferred_account:
+                    cursor.execute(
+                        "SELECT * FROM shaobor_auth_store WHERE login_account = ? AND COALESCE(user_token, '') != ''",
+                        (preferred_account,),
+                    )
+                    row = cursor.fetchone()
+                if not row:
+                    cursor.execute(
+                        "SELECT * FROM shaobor_auth_store WHERE COALESCE(user_token, '') != '' ORDER BY last_update DESC LIMIT 1"
+                    )
+                    row = cursor.fetchone()
+                if row:
+                    res = dict(row)
+                    try:
+                        res["power_user_list"] = json.loads(res["power_user_list"])
+                    except Exception:
+                        res["power_user_list"] = []
+                    return res
+                return None
+            finally:
+                conn.close()
+        return await self.hass.async_add_executor_job(_get)
+
     async def async_save_mobile_auth(
         self, machine_id: str, profile: Dict, session: Dict | None = None
     ) -> None:
